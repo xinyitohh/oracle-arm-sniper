@@ -1,0 +1,63 @@
+name: OCI ARM sniper
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+concurrency:
+  group: oci-arm-sniper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  snipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install oci
+
+      - name: Write OCI config
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_KEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          printf '%s\n' "$OCI_CONFIG" > ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Snipe
+        env:
+          SNIPER_MAX_MINUTES: "35"
+        run: python sniper.py
+
+      - name: Announce
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f result.json ]; then
+            IP=$(python -c "import json;print(json.load(open('result.json'))['public_ip'])")
+            {
+              echo "### ✅ Got Oracle ARM instance: $IP"
+              echo '```json'
+              cat result.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if ! gh issue list --state open --json title --jq '.[].title' | grep -q "$IP"; then
+              gh issue create --title "✅ Oracle ARM instance ready — $IP" --body "$(cat result.json)"
+            fi
+          else
+            echo "still hunting..." >> "$GITHUB_STEP_SUMMARY"
+          fi
