@@ -3,10 +3,11 @@
 Retries LaunchInstance every ~85s until capacity frees up, then waits for the
 instance to reach RUNNING and prints its public IP.
 
-Stop conditions:
-  - launch succeeds -> waits for RUNNING -> writes result.json and exits 0
-  - an A1.Flex instance already exists -> exits 0
-  - a hard error (LimitExceeded / NotAuthorizedOrNotFound / bad config) -> exits 2
+Exit codes:
+  0  an instance exists and is up -> result.json written
+  2  hard error (LimitExceeded, auth, bad config) -> stop, a human has to look
+  3  time budget reached, still no instance -> start the next run
+Network errors, 429 and 5xx (including "out of capacity") are retried.
 """
 import json
 import os
@@ -32,6 +33,7 @@ PACE_SECONDS = 85   # community-measured safe interval; don't go below ~85s
 # For GitHub Actions: exit(0) after this many minutes so a scheduled run can hand
 # over to the next one. 0 = run forever.
 MAX_MINUTES = float(os.environ.get("SNIPER_MAX_MINUTES") or 0)
+DONE, HARD_ERROR, TIME_UP = 0, 2, 3
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(BASE_DIR, "sniper.log")
 RESULT_FILE = os.path.join(BASE_DIR, "result.json")
@@ -56,21 +58,17 @@ def client():
 
 
 def find_existing(compute, ad):
-    """Return id of any running/provisioning A1.Flex instance, else None."""
-    try:
-        resp = oci.pagination.list_call_get_all_results(
-            compute.list_instances,
-            compartment_id=TENANCY_ID,
-            availability_domain=ad,
-        )
-    except oci.exceptions.ServiceError as e:
-        log(f"list_instances failed: {e.code} {e.message}")
-        return None
+    """Return the id of any non-terminated A1.Flex instance, else None.
+
+    API errors propagate: if we cannot check, we must not launch.
+    """
+    resp = oci.pagination.list_call_get_all_results(
+        compute.list_instances,
+        compartment_id=TENANCY_ID,
+        availability_domain=ad,
+    )
     for inst in resp.data:
-        if inst.shape == SHAPE and inst.lifecycle_state in (
-            "RUNNING", "PROVISIONING", "STARTING", "CREATING_IMAGE",
-            "MOVING", "STOPPING", "STOPPED", "STARTING",
-        ):
+        if inst.shape == SHAPE and inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
             return inst.id
     return None
 
@@ -100,92 +98,101 @@ def wait_running(compute, vn, instance_id, timeout=600):
         if inst.lifecycle_state == "RUNNING":
             time.sleep(10)  # give VNIC a moment
             return inst, get_public_ip(compute, vn, instance_id)
-        if inst.lifecycle_state in ("TERMINATED", "TERMINATING"):
+        if inst.lifecycle_state in ("TERMINATED", "TERMINATING", "STOPPING", "STOPPED"):
             return inst, None
         time.sleep(10)
     return None, None
 
 
+def launch(compute, ad, ocpus, mem):
+    details = oci.core.models.LaunchInstanceDetails(
+        compartment_id=TENANCY_ID,
+        availability_domain=ad,
+        display_name=DISPLAY_NAME,
+        shape=SHAPE,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=ocpus, memory_in_gbs=mem
+        ),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=IMAGE_ID),
+        create_vnic_details=oci.core.models.CreateVnicDetails(
+            subnet_id=SUBNET_ID, assign_public_ip=True
+        ),
+        metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+    )
+    return compute.launch_instance(details, opc_retry_token=str(uuid.uuid4())).data
+
+
+def settle(compute, vn, instance_id):
+    """Wait for an existing instance. True once there is nothing left to hunt."""
+    inst, ip = wait_running(compute, vn, instance_id)
+    if inst is None or inst.lifecycle_state in ("TERMINATED", "TERMINATING"):
+        return False
+    _finish(inst, ip)
+    return True
+
+
+def is_hard(e):
+    """4xx means our request or account is wrong; 409 and 429 pass with time."""
+    return 400 <= e.status < 500 and e.status not in (409, 429)
+
+
 def main():
     log("=== sniper start ===")
-    compute, vn = client()
+    try:
+        compute, vn = client()
+        identity = oci.identity.IdentityClient(oci.config.from_file())
+    except Exception as e:  # noqa: BLE001
+        log(f"bad OCI config: {e!r}")
+        return HARD_ERROR
 
-    ads = [d.name for d in oci.pagination.list_call_get_all_results(
-        oci.identity.IdentityClient(oci.config.from_file()).list_availability_domains,
-        compartment_id=TENANCY_ID,
-    ).data]
-    log(f"availability domains: {ads}")
-
+    ads = []
     attempt = 0
-    pace = PACE_SECONDS
     deadline = time.time() + MAX_MINUTES * 60 if MAX_MINUTES > 0 else None
-    while True:
+    while not (deadline and time.time() >= deadline):
         attempt += 1
-        if deadline and time.time() >= deadline:
-            log("time budget reached; next scheduled run continues")
-            return 0
-        for ad in ads:
-            existing = find_existing(compute, ad)
-            if existing:
-                log(f"an A1.Flex instance already exists: {existing} (stopping)")
-                inst, ip = wait_running(compute, vn, existing)
-                if ip:
-                    _finish(inst, ip)
-                return 0
-
-            # one launch request per round: Oracle rate-limits ~1 launch per 67-140s
-            ocpus, mem = SIZES[(attempt - 1) % len(SIZES)]
-            for ocpus, mem in [(ocpus, mem)]:
-                details = oci.core.models.LaunchInstanceDetails(
-                    compartment_id=TENANCY_ID,
-                    availability_domain=ad,
-                    display_name=DISPLAY_NAME,
-                    shape=SHAPE,
-                    shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                        ocpus=ocpus, memory_in_gbs=mem
-                    ),
-                    source_details=oci.core.models.InstanceSourceViaImageDetails(
-                        image_id=IMAGE_ID
-                    ),
-                    create_vnic_details=oci.core.models.CreateVnicDetails(
-                        subnet_id=SUBNET_ID, assign_public_ip=True
-                    ),
-                    metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-                )
-                try:
-                    inst = compute.launch_instance(
-                        details, opc_retry_token=str(uuid.uuid4())
-                    ).data
-                except oci.exceptions.ServiceError as e:
-                    msg = f"{e.status} {e.code} {e.message}".strip()
-                    if e.status == 500 and "Out of host capacity" in (e.message or ""):
-                        log(f"#{attempt} {ad} {ocpus}c/{mem}g -> out of capacity")
-                        continue
-                    if e.status == 429:
-                        log(f"#{attempt} {ad} {ocpus}c/{mem}g -> rate limited (429), waiting 150s")
-                        time.sleep(150)
-                        continue
-                    log(f"#{attempt} {ad} {ocpus}c/{mem}g -> HARD ERROR: {msg}")
-                    return 2
-                except Exception as e:  # noqa: BLE001
-                    log(f"#{attempt} {ocpus}c/{mem}g -> exception: {e!r}")
-                    time.sleep(30)
-                    continue
-
-                log(f"LAUNCHED {inst.id} ({ocpus} OCPU / {mem} GB) in {ad}")
-                inst, ip = wait_running(compute, vn, inst.id)
-                if inst is not None and inst.lifecycle_state == "RUNNING" and ip:
-                    _finish(inst, ip)
-                    return 0
-                log("launched instance did not reach RUNNING with a public IP; retrying")
-                break  # let next loop iteration re-check
+        # one launch request per round: Oracle rate-limits ~1 launch per 67-140s
+        ocpus, mem = SIZES[(attempt - 1) % len(SIZES)]
+        tag = f"#{attempt} {ocpus}c/{mem}g"
+        backoff = 0
+        try:
+            if not ads:
+                ads = [d.name for d in oci.pagination.list_call_get_all_results(
+                    identity.list_availability_domains, compartment_id=TENANCY_ID
+                ).data]
+                log(f"availability domains: {ads}")
+            ad = ads[(attempt - 1) % len(ads)]
+            existing = None
+            for name in ads:
+                existing = existing or find_existing(compute, name)
+            if not existing:
+                existing = launch(compute, ad, ocpus, mem).id
+                log(f"LAUNCHED {existing} ({ocpus} OCPU / {mem} GB) in {ad}")
+            if settle(compute, vn, existing):
+                return DONE
+            log(f"instance {existing} is not up yet; checking again")
+        except oci.exceptions.ServiceError as e:
+            if e.status == 500 and "Out of host capacity" in (e.message or ""):
+                log(f"{tag} -> out of capacity")
+            elif e.status == 429:
+                log(f"{tag} -> rate limited (429), backing off")
+                backoff = 150
+            elif is_hard(e):
+                log(f"{tag} -> HARD ERROR: {e.status} {e.code} {e.message}")
+                return HARD_ERROR
+            else:
+                log(f"{tag} -> temporary error: {e.status} {e.code} {e.message}")
+        except Exception as e:  # noqa: BLE001
+            log(f"{tag} -> exception: {e!r}")
 
         # gentle jitter so we don't hit the exact same second every time
-        wait = pace + random.randint(0, 25)
+        wait = backoff + PACE_SECONDS + random.randint(0, 25)
         if deadline:
             wait = min(wait, max(1, deadline - time.time()))
         log(f"sleeping {wait:.0f}s ...")
         time.sleep(wait)
+
+    log("time budget reached; the next run continues")
+    return TIME_UP
 
 
 def _finish(inst, ip):
@@ -197,7 +204,7 @@ def _finish(inst, ip):
         "memory_in_gbs": getattr(inst.shape_config, "memory_in_gbs", None),
         "availability_domain": inst.availability_domain,
         "public_ip": ip,
-        "ssh": f"ssh -i ~/.oci/oci_api_key.pem opc@{ip}  # or ubuntu@",
+        "ssh": f"ssh -i <your-private-key.key> ubuntu@{ip}",
         "time": datetime.now().isoformat(timespec="seconds"),
     }
     with open(RESULT_FILE, "w", encoding="utf-8") as f:

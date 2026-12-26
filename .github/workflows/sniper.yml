@@ -12,11 +12,12 @@ concurrency:
 permissions:
   contents: read
   issues: write
+  actions: write # start the next run, disable after success
 
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -38,9 +39,15 @@ jobs:
           chmod 600 ~/.oci/config
 
       - name: Snipe
+        id: snipe
         env:
-          SNIPER_MAX_MINUTES: "35"
-        run: python sniper.py
+          SNIPER_MAX_MINUTES: "340"
+        run: |
+          code=0
+          python sniper.py || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          # 3 = time is up, not a failure
+          if [ "$code" != 0 ] && [ "$code" != 3 ]; then exit "$code"; fi
 
       - name: Announce
         if: always()
@@ -61,3 +68,16 @@ jobs:
           else
             echo "still hunting..." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # The cron above is only a backup: GitHub delays it by hours.
+      - name: Start the next run
+        if: steps.snipe.outputs.code == '3'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run sniper.yml --ref "$GITHUB_REF_NAME"
+
+      - name: Stop hunting after success
+        if: steps.snipe.outputs.code == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow disable sniper.yml
